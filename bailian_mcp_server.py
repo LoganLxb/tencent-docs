@@ -27,6 +27,7 @@ DEFAULT_PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "tencent-docs-bailian-mcp"
 _JSON_DECODER = json.JSONDecoder()
 _STDIN_PENDING = bytearray()
+_MISSING = object()
 
 
 def _load_runtime_config() -> Dict[str, str]:
@@ -134,6 +135,58 @@ def _extract_result_payload(response: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def _sanitize_tool_definition(tool: Any) -> Any:
+    """Remove outputSchema from upstream tools for Bailian compatibility.
+
+    Tencent Docs upstream tools may declare `outputSchema`, but many tools still
+    return JSON text inside `content` instead of MCP `structuredContent`.
+    Bailian validates this strictly and rejects such responses. Stripping the
+    schema keeps the tools callable while we still expose structured content on a
+    best-effort basis during `tools/call`.
+    """
+    if not isinstance(tool, dict):
+        return tool
+
+    sanitized = dict(tool)
+    sanitized.pop("outputSchema", None)
+    return sanitized
+
+
+def _try_parse_json_text(text: str) -> Any:
+    """Parse a text block as JSON when it is a complete JSON payload."""
+    stripped = text.strip()
+    if not stripped:
+        return _MISSING
+
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        return _MISSING
+
+
+def _extract_structured_content(result: Dict[str, Any]) -> Any:
+    """Best-effort conversion from upstream tool result to structured content."""
+    if "structuredContent" in result:
+        return result["structuredContent"]
+
+    content = result.get("content")
+    if isinstance(content, list):
+        text_items = []
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") != "text":
+                return _MISSING
+            text = item.get("text")
+            if not isinstance(text, str):
+                return _MISSING
+            text_items.append(text)
+
+        if len(text_items) != 1:
+            return _MISSING
+        return _try_parse_json_text(text_items[0])
+
+    return result
+
+
 class StdioJsonRpcServer:
     """Minimal MCP stdio server implementation."""
 
@@ -202,7 +255,7 @@ class StdioJsonRpcServer:
         tools = result.get("tools")
         if not isinstance(tools, list):
             raise RuntimeError("上游 tools/list 返回缺少 tools 列表")
-        return {"tools": tools}
+        return {"tools": [_sanitize_tool_definition(tool) for tool in tools]}
 
     def _handle_tools_call(self, params: Any) -> Dict[str, Any]:
         normalized = _normalize_tool_call_params(params)
@@ -222,9 +275,15 @@ class StdioJsonRpcServer:
 
         content = result.get("content")
         if isinstance(content, list):
-            return {"content": content}
+            tool_result: Dict[str, Any] = {"content": content}
+            structured_content = _extract_structured_content(result)
+            if structured_content is not _MISSING:
+                tool_result["structuredContent"] = structured_content
+            if isinstance(result.get("isError"), bool):
+                tool_result["isError"] = result["isError"]
+            return tool_result
 
-        return {
+        tool_result = {
             "content": [
                 {
                     "type": "text",
@@ -232,6 +291,12 @@ class StdioJsonRpcServer:
                 }
             ]
         }
+        structured_content = _extract_structured_content(result)
+        if structured_content is not _MISSING:
+            tool_result["structuredContent"] = structured_content
+        if isinstance(result.get("isError"), bool):
+            tool_result["isError"] = result["isError"]
+        return tool_result
 
     @staticmethod
     def _build_error(
